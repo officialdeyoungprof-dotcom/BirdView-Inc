@@ -1021,8 +1021,98 @@
       }
     }
 
-    // GAME CODE
+    // GAME STATE MANAGEMENT - FIXED VERSION
     let playerName, roomCode, reviewEndTime, reviewInterval, isReviewPaused = false, requiredQuestionCount = 5, otherPlayerName = null;
+    let gameStateListener = null;
+    let reviewCompleted = false; // NEW: Track if this player's review is complete
+
+    // Game states
+    const GAME_STATES = {
+      SETUP: 'setup',
+      CREATING_QUESTIONS: 'creating_questions', 
+      QUESTIONS_SUBMITTED: 'questions_submitted',
+      REVIEW_COMPLETED: 'review_completed', // NEW: Player finished their review period
+      BOTH_QUESTIONS_READY: 'both_questions_ready',
+      ANSWERING: 'answering',
+      COMPLETED: 'completed'
+    };
+
+    function updateGameState(newState, additionalData = {}) {
+      const stateData = {
+        state: newState,
+        player: playerName,
+        timestamp: Date.now(),
+        ...additionalData
+      };
+      
+      return db.ref(`rooms/${roomCode}/gameState/${playerName}`).set(stateData);
+    }
+
+    function listenForGameStateChanges() {
+      if (gameStateListener) {
+        gameStateListener.off();
+      }
+      
+      gameStateListener = db.ref(`rooms/${roomCode}/gameState`);
+      gameStateListener.on('value', function(snapshot) {
+        const states = snapshot.val();
+        if (!states) return;
+        
+        const players = Object.keys(states);
+        const otherPlayer = players.find(p => p !== playerName);
+        
+        if (otherPlayer && !otherPlayerName) {
+          otherPlayerName = otherPlayer;
+          updateRoomInfo(roomCode, playerName, otherPlayer);
+        }
+        
+        // FIXED: Only check for transition when BOTH players have completed their review
+        if (players.length === 2) {
+          const allStates = Object.values(states);
+          const bothReviewCompleted = allStates.every(s => 
+            s.state === GAME_STATES.REVIEW_COMPLETED || 
+            s.state === GAME_STATES.BOTH_QUESTIONS_READY ||
+            s.state === GAME_STATES.ANSWERING ||
+            s.state === GAME_STATES.COMPLETED
+          );
+          
+          if (bothReviewCompleted) {
+            // Update both players to BOTH_QUESTIONS_READY state
+            const currentState = states[playerName]?.state;
+            if (currentState === GAME_STATES.REVIEW_COMPLETED) {
+              updateGameState(GAME_STATES.BOTH_QUESTIONS_READY).then(() => {
+                transitionToAnswering();
+              });
+            } else if (currentState === GAME_STATES.BOTH_QUESTIONS_READY) {
+              // Check if we should transition to answering
+              const otherState = states[otherPlayer]?.state;
+              if (otherState === GAME_STATES.BOTH_QUESTIONS_READY || otherState === GAME_STATES.ANSWERING) {
+                transitionToAnswering();
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function transitionToAnswering() {
+      // Only transition if we're not already in answering state
+      const currentSection = document.querySelector('.section:not(.hidden)');
+      if (currentSection?.id === 'answer-section') {
+        return; // Already in answering phase
+      }
+      
+      showStateMessage("🎯 Both players ready! Loading questions...");
+      
+      // FIXED: Only clear timer if this player's review is already complete
+      if (reviewCompleted && reviewInterval) {
+        clearInterval(reviewInterval);
+      }
+      
+      setTimeout(() => {
+        startAnswering();
+      }, 1500);
+    }
 
     function createRoom() {
       playerName = document.getElementById('playerName').value.trim();
@@ -1042,18 +1132,19 @@
       db.ref(`rooms/${roomCode}/settings`).set({
         creator: playerName,
         createdAt: Date.now()
+      }).then(() => {
+        // Initialize game state
+        updateGameState(GAME_STATES.SETUP);
+        listenForGameStateChanges();
+        
+        updateRoomInfo(roomCode, playerName);
+        showSuccess('auth-error', `Room created: ${roomCode} - Share this code with your friend!`);
+        announceToScreenReader(`Room created with code ${roomCode}`);
+        
+        // Move to game setup
+        document.getElementById('auth-section').classList.add('hidden');
+        document.getElementById('question-setup-section').classList.remove('hidden');
       });
-      
-      // Listen for other players joining
-      listenForJoins();
-      
-      updateRoomInfo(roomCode, playerName);
-      showSuccess('auth-error', `Room created: ${roomCode} - Share this code with your friend!`);
-      announceToScreenReader(`Room created with code ${roomCode}`);
-      
-      // Move to game setup
-      document.getElementById('auth-section').classList.add('hidden');
-      document.getElementById('question-setup-section').classList.remove('hidden');
     }
 
     function joinRoom() {
@@ -1077,38 +1168,32 @@
           const settings = snapshot.val();
           const creatorName = settings.creator;
           
-          // Notify room creator
-          showNotification(`${playerName} joined room ${roomCode}!`);
-          
-          // Add player to room
-          db.ref(`rooms/${roomCode}/players/${playerName}`).set({
-            joinedAt: Date.now()
+          // Initialize game state for joiner
+          updateGameState(GAME_STATES.SETUP).then(() => {
+            listenForGameStateChanges();
+            
+            // Notify room creator
+            showNotification(`${playerName} joined room ${roomCode}!`);
+            
+            updateRoomInfo(roomCode, playerName, creatorName);
+            showSuccess('room-error', `Joined room: ${roomCode}`);
+            announceToScreenReader(`Joined room ${roomCode}`);
+            
+            // Wait for game setup from creator or check if already set up
+            if (settings.requiredQuestionCount) {
+              requiredQuestionCount = settings.requiredQuestionCount;
+              enterQuestionMode();
+            } else {
+              document.getElementById('auth-section').classList.add('hidden');
+              document.getElementById('waiting-section').classList.remove('hidden');
+              document.getElementById('waiting-section').innerHTML = '<div class="loading-indicator">⏳ Waiting for room creator to set up the game...</div>';
+              
+              // Listen for setup completion
+              listenForRoomUpdates();
+            }
           });
-          
-          // Listen for room updates (question count, etc.)
-          listenForRoomUpdates();
-          
-          updateRoomInfo(roomCode, playerName, creatorName);
-          showSuccess('room-error', `Joined room: ${roomCode}`);
-          announceToScreenReader(`Joined room ${roomCode}`);
-          
-          // Wait for game setup from creator
-          document.getElementById('auth-section').classList.add('hidden');
-          document.getElementById('waiting-section').classList.remove('hidden');
-          document.getElementById('waiting-section').innerHTML = '<div class="loading-indicator">⏳ Waiting for room creator to set up the game...</div>';
         } else {
           showError('room-error', 'Room not found. Please check the code.');
-        }
-      });
-    }
-
-    function listenForJoins() {
-      db.ref(`rooms/${roomCode}/players`).on('child_added', function(snapshot) {
-        const joinerName = snapshot.key;
-        if (joinerName !== playerName) {
-          otherPlayerName = joinerName;
-          showNotification(`${joinerName} joined your room ${roomCode}!`);
-          updateRoomInfo(roomCode, playerName, joinerName);
         }
       });
     }
@@ -1116,7 +1201,7 @@
     function listenForRoomUpdates() {
       db.ref(`rooms/${roomCode}/settings`).on('value', function(snapshot) {
         const settings = snapshot.val();
-        if (settings && settings.requiredQuestionCount) {
+        if (settings && settings.requiredQuestionCount && requiredQuestionCount !== settings.requiredQuestionCount) {
           requiredQuestionCount = settings.requiredQuestionCount;
           // Start question creation if setup is complete
           if (document.getElementById('waiting-section').innerHTML.includes('Waiting for room creator')) {
@@ -1132,15 +1217,18 @@
       // Update room settings
       db.ref(`rooms/${roomCode}/settings`).update({
         requiredQuestionCount: requiredQuestionCount
+      }).then(() => {
+        document.getElementById('question-setup-section').classList.add('hidden');
+        enterQuestionMode();
       });
-      
-      document.getElementById('question-setup-section').classList.add('hidden');
-      enterQuestionMode();
     }
 
     function enterQuestionMode() {
       document.getElementById('waiting-section').classList.add('hidden');
       document.getElementById('question-section').classList.remove('hidden');
+      
+      // Update game state
+      updateGameState(GAME_STATES.CREATING_QUESTIONS);
       
       // Update UI to show required question count
       document.querySelector('#question-section h3').textContent = `Add Your Questions (${requiredQuestionCount} required)`;
@@ -1237,19 +1325,22 @@
       document.getElementById('submit-btn').disabled = true;
       document.getElementById('submit-btn').textContent = 'Submitting...';
       
-      db.ref(`rooms/${roomCode}/questions/${playerName}`).set(questions)
-        .then(() => {
-          showSuccess('question-error', 'Questions submitted! You now have 1 minute to review and make changes.');
-          reviewEndTime = Date.now() + (1 * 60 * 1000); // 1 min
-          startReviewTimerVisible();
-          announceToScreenReader('Questions submitted successfully. Review period started.');
-        })
-        .catch(err => {
-          showError('question-error', 'Failed to save your questions. Please try again.');
-          document.getElementById('submit-btn').disabled = false;
-          document.getElementById('submit-btn').textContent = 'Submit Questions';
-          console.error(err);
-        });
+      // Save questions and update state
+      Promise.all([
+        db.ref(`rooms/${roomCode}/questions/${playerName}`).set(questions),
+        updateGameState(GAME_STATES.QUESTIONS_SUBMITTED)
+      ]).then(() => {
+        showSuccess('question-error', 'Questions submitted! You now have 1 minute to review and make changes.');
+        reviewEndTime = Date.now() + (1 * 60 * 1000); // 1 min
+        reviewCompleted = false; // Reset review completion status
+        startReviewTimerVisible();
+        announceToScreenReader('Questions submitted successfully. Review period started.');
+      }).catch(err => {
+        showError('question-error', 'Failed to save your questions. Please try again.');
+        document.getElementById('submit-btn').disabled = false;
+        document.getElementById('submit-btn').textContent = 'Submit Questions';
+        console.error(err);
+      });
     }
 
     function startReviewTimerVisible() {
@@ -1264,15 +1355,19 @@
         
         let diff = reviewEndTime - Date.now();
         if (diff <= 0) {
+          // FIXED: Timer ended naturally - mark review as completed
           clearInterval(reviewInterval);
+          reviewCompleted = true;
+          
           document.getElementById('review-timer-visible').innerHTML = "Reflection time ended!";
           document.querySelectorAll('.question-block input, .question-block select').forEach(el => el.disabled = true);
           document.querySelectorAll('.edit-btn').forEach(btn => btn.classList.remove('hidden'));
           
-          showStateMessage("🕐 Time's up! Waiting for other player to finish...");
-          announceToScreenReader('Review time ended. Waiting for other player.', true);
-          
-          setTimeout(startAnswering, 900);
+          // FIXED: Update state to review completed instead of immediately transitioning
+          updateGameState(GAME_STATES.REVIEW_COMPLETED).then(() => {
+            showStateMessage("🕒 Your review time ended! Waiting for other player...");
+            announceToScreenReader('Review time ended. Waiting for other player.', true);
+          });
         } else {
           let m = Math.floor(diff / 60000);
           let s = Math.floor((diff % 60000) / 1000);
@@ -1321,36 +1416,62 @@
       updateTimer();
     }
 
-    let questionsListener = null;
     function startAnswering() {
+      // Update game state
+      updateGameState(GAME_STATES.ANSWERING);
+      
+      // Hide question section, show answer section
       document.getElementById('question-section').classList.add('hidden');
       document.getElementById('answer-section').classList.remove('hidden');
-      document.getElementById('waiting-section').classList.remove('hidden');
       document.getElementById('waiting-answers').classList.remove('hidden');
-      startWaitingTimer();
-      announceToScreenReader('Now waiting for other player to submit questions');
       
-      if (questionsListener) {
-        questionsListener.off();
-        questionsListener = null;
-      }
+      announceToScreenReader('Loading questions to answer...');
+      
+      // Load the other player's questions
+      db.ref(`rooms/${roomCode}/questions`).once('value').then(snapshot => {
+        const allQuestions = snapshot.val();
+        if (!allQuestions) {
+          showError('answer-error', 'No questions found. Please refresh and try again.');
+          return;
+        }
+        
+        // Find the other player's questions
+        const otherPlayer = Object.keys(allQuestions).find(name => name !== playerName);
+        if (!otherPlayer || !allQuestions[otherPlayer]) {
+          // Questions not ready yet, wait for them
+          document.getElementById('waiting-section').classList.remove('hidden');
+          startWaitingTimer();
+          waitForOtherPlayerQuestions();
+          return;
+        }
+        
+        // Questions are ready, show them
+        document.getElementById('waiting-section').classList.add('hidden');
+        document.getElementById('waiting-answers').classList.add('hidden');
+        showQuestionsToAnswer(allQuestions[otherPlayer], otherPlayer);
+        announceToScreenReader(`Questions loaded from ${otherPlayer}. Ready to answer!`);
+        
+      }).catch(error => {
+        showError('answer-error', 'Error loading questions. Please refresh and try again.');
+        console.error('Error loading questions:', error);
+      });
+    }
+
+    function waitForOtherPlayerQuestions() {
       const questionsRef = db.ref(`rooms/${roomCode}/questions`);
-      questionsListener = questionsRef;
-      questionsRef.on('value', function(snap) {
-        const all = snap.val();
-        if (!all) return;
-        const otherPlayer = Object.keys(all).find(name => name !== playerName);
-        if (otherPlayer) {
-          const qs = all[otherPlayer];
+      const questionListener = questionsRef.on('value', function(snapshot) {
+        const allQuestions = snapshot.val();
+        if (!allQuestions) return;
+        
+        const otherPlayer = Object.keys(allQuestions).find(name => name !== playerName);
+        if (otherPlayer && allQuestions[otherPlayer]) {
+          // Questions are now available
+          questionsRef.off('value', questionListener);
           document.getElementById('waiting-section').classList.add('hidden');
           document.getElementById('waiting-answers').classList.add('hidden');
-          showQuestionsToAnswer(qs, otherPlayer);
-          questionsRef.off('value');
+          showQuestionsToAnswer(allQuestions[otherPlayer], otherPlayer);
           announceToScreenReader(`Questions loaded from ${otherPlayer}. Ready to answer!`);
         }
-      }, function(error) {
-        showError('answer-error', 'Error loading questions. Please refresh and try again.');
-        console.error(error);
       });
     }
 
@@ -1396,38 +1517,58 @@
       document.getElementById('waiting-answers').classList.remove('hidden');
       announceToScreenReader('Submitting answers...');
       
-      db.ref(`rooms/${roomCode}/answers/${playerName}`).set(answers)
-        .then(() => {
-          waitForBothAnswers(answers);
-        })
-        .catch(err => {
-          showError('answer-error', 'Failed to save your answers. Please try again.');
-          document.getElementById('waiting-answers').classList.add('hidden');
-          console.error(err);
-        });
+      // Submit answers and update game state
+      Promise.all([
+        db.ref(`rooms/${roomCode}/answers/${playerName}`).set(answers),
+        updateGameState(GAME_STATES.COMPLETED)
+      ]).then(() => {
+        waitForBothAnswers(answers);
+      }).catch(err => {
+        showError('answer-error', 'Failed to save your answers. Please try again.');
+        document.getElementById('waiting-answers').classList.add('hidden');
+        console.error('Error submitting answers:', err);
+      });
     }
 
     function waitForBothAnswers(myAnswers) {
       const otherPlayer = document.getElementById('answer-container').getAttribute('data-other-player');
-      const answersRef = db.ref(`rooms/${roomCode}/answers`);
-      const questionsRef = db.ref(`rooms/${roomCode}/questions`);
       
-      answersRef.on('value', function(snap) {
-        const allAnswers = snap.val();
+      // Check if other player's answers are already available
+      db.ref(`rooms/${roomCode}/answers`).once('value').then(snapshot => {
+        const allAnswers = snapshot.val();
         if (allAnswers && allAnswers[playerName] && allAnswers[otherPlayer]) {
-          questionsRef.once('value').then(snap => {
-            const allQuestions = snap.val();
-            calculateResults(
-              myAnswers,
-              allQuestions[otherPlayer],
-              otherPlayer,
-              allQuestions,
-              allAnswers[otherPlayer]
-            );
-            document.getElementById('waiting-answers').classList.add('hidden');
-            answersRef.off();
+          // Both answers are ready
+          loadQuestionsAndCalculateResults(myAnswers, otherPlayer, allAnswers[otherPlayer]);
+        } else {
+          // Wait for other player's answers
+          const answersRef = db.ref(`rooms/${roomCode}/answers`);
+          const answerListener = answersRef.on('value', function(snapshot) {
+            const allAnswers = snapshot.val();
+            if (allAnswers && allAnswers[playerName] && allAnswers[otherPlayer]) {
+              answersRef.off('value', answerListener);
+              loadQuestionsAndCalculateResults(myAnswers, otherPlayer, allAnswers[otherPlayer]);
+            }
           });
         }
+      });
+    }
+
+    function loadQuestionsAndCalculateResults(myAnswers, otherPlayer, otherPlayerAnswers) {
+      db.ref(`rooms/${roomCode}/questions`).once('value').then(snapshot => {
+        const allQuestions = snapshot.val();
+        if (allQuestions) {
+          calculateResults(
+            myAnswers,
+            allQuestions[otherPlayer],
+            otherPlayer,
+            allQuestions,
+            otherPlayerAnswers
+          );
+          document.getElementById('waiting-answers').classList.add('hidden');
+        }
+      }).catch(error => {
+        showError('answer-error', 'Error loading questions for results. Please refresh.');
+        console.error('Error loading questions for results:', error);
       });
     }
 
@@ -1476,6 +1617,13 @@
         (otherScoreHTML ? `<hr style="margin: 30px 0;">${otherScoreHTML}${otherBreakdownHTML}` : "");
 
       announceToScreenReader(`Results ready. You scored ${percent} percent - ${tag}`);
+      
+      // Clean up listeners and schedule room cleanup
+      if (gameStateListener) {
+        gameStateListener.off();
+        gameStateListener = null;
+      }
+      
       attemptRoomCleanup(all, playerName, otherPlayer);
     }
 
@@ -1527,7 +1675,13 @@
         closeAboutName();
       }
     });
+
+    // Cleanup listeners on page unload
+    window.addEventListener('beforeunload', function() {
+      if (gameStateListener) {
+        gameStateListener.off();
+      }
+    });
   </script>
 </body>
-
 </html>
